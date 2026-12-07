@@ -107,3 +107,6 @@ downloads/
 !/lib/dependencies/py38/sources/ecos-2.0.14.tar.gz
 !/lib/pcan/5.15.148-tegra/pcan.ko
 !/lib/pcan/peak-linux-driver-9.3.1.tar.gz
+
+# Local development tests are kept outside the customer repository.
+/tests/

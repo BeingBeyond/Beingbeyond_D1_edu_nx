@@ -25,7 +25,6 @@ from d1_example_errors import (
 if __name__ == "__main__":
     install_error_hook()
 
-import random
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -44,7 +43,7 @@ from device_detection import resolve_devices, device_operation
 
 
 from rps_common import (
-    FINGER_ORDER, SingleHandDetector, StableGesture, StereoCfg, draw_overlay,
+    FINGER_ORDER, RpsHandDetector, StableGesture, StereoCfg, draw_overlay,
     finger_bend_scores, infer_finger_indices, init_right_hand_retargeting,
     retarget_joint_pos, winning_gesture,
 )
@@ -54,6 +53,8 @@ from rps_common import (
 class HeadArmCfg:
     dev: str = "auto"
     baudrate: int = 1_000_000
+    speed_deg_s: Tuple[float, ...] = (120.0,) * 8
+    accel_deg_s2: Tuple[float, ...] = (60.0,) * 8
     q_init_deg: Tuple[float, ...] = (
         0.0, -15.0,
          20.0, -60.0, 50.0, 0.0, 40.0, 30.0,
@@ -90,7 +91,7 @@ class RpsCfg:
     middle_threshold: float = 0.45
     ring_threshold: float = 0.35
     pinky_threshold: float = 0.30
-    stable_frames: int = 3
+    stable_frames: int = 2
     unknown_reset_frames: int = 2
 
     @property
@@ -106,11 +107,8 @@ class RpsCfg:
 
 @dataclass(frozen=True)
 class IdleCfg:
-    enabled: bool = False
+    enabled: bool = True
     trigger_after_s: float = 2.0
-    dance_interval_s: float = 1.0
-    dance_steps: int = 4
-    thumbs_up_hold_s: float = 2.0
     wait_pos_tol_deg: float = 5.0
     wait_vel_tol_deg_s: float = 5.0
     wait_timeout_s: float = 3.0
@@ -269,112 +267,40 @@ def apply_posture(
 
 
 def apply_thumbs_up_idle_posture(head_arm: HeadArmRobot, hand: DexHand, idle_cfg: IdleCfg, devices=None) -> None:
-    elapsed = apply_posture(
-        head_arm,
-        hand,
+    # Issue the pose without waiting so a new gesture can be handled promptly.
+    apply_posture(
+        head_arm, hand,
         head_deg=(0.0, 0.0),
         arm_deg=(20.0, -60.0, 50.0, 90.0, 70.0, 10.0),
         hand_q_norm=(0.0, 0.0, 1.0, 1.0, 1.0, 1.0),
-        wait=True,
-        idle_cfg=idle_cfg,
-        devices=devices,
+        wait=False, idle_cfg=idle_cfg, devices=devices,
     )
-    if elapsed is not None:
-        print(f"Reached idle thumbs-up posture in {elapsed:.2f} s.")
-    else:
-        report_error(target_warning(), severity="warning")
+    print("No active gesture; showing thumbs-up.")
 
 
 class IdleMotion:
-    def __init__(
-        self,
-        cfg: IdleCfg,
-        ready_head_arm_deg: Tuple[float, ...],
-        ready_hand_q_norm: Tuple[float, ...],
-        devices=None,
-    ):
-        self.devices = devices or {}
+    """Show thumbs-up once and retain it until a new gesture is detected."""
+    def __init__(self, cfg: IdleCfg, ready_head_arm_deg: Tuple[float, ...],
+                 ready_hand_q_norm: Tuple[float, ...], devices=None):
         self.cfg = cfg
-        self.ready_head_arm_deg = ready_head_arm_deg
-        self.ready_hand_q_norm = ready_hand_q_norm
-        self.mode: Optional[str] = None
-        self.next_step_time = 0.0
-        self.dance_index = 0
-        self.dance_steps_done = 0
-        self.completed = False
+        self.devices = devices or {}
+        self.active = False
 
     def reset(self) -> None:
-        self.mode = None
-        self.next_step_time = 0.0
-        self.dance_index = 0
-        self.dance_steps_done = 0
-        self.completed = False
-
-    def _move_to_ready_posture(self, head_arm: HeadArmRobot, hand: DexHand) -> None:
-        apply_posture(
-            head_arm,
-            hand,
-            head_deg=self.ready_head_arm_deg[:2],
-            arm_deg=self.ready_head_arm_deg[2:],
-            hand_q_norm=self.ready_hand_q_norm,
-            wait=True,
-            idle_cfg=self.cfg,
-            devices=self.devices,
-        )
-        self.completed = True
-        print("Idle action finished. Back to rock-paper-scissors ready posture.")
+        self.active = False
 
     def update(self, head_arm: HeadArmRobot, hand: DexHand, now: float) -> Optional[str]:
-        if self.completed:
-            return None
-
-        if self.mode is None:
-            self.mode = random.choice(("dance", "thumbs_up"))
-            self.next_step_time = 0.0
-            self.dance_index = 0
-            self.dance_steps_done = 0
-            print(f"No active rock-paper-scissors gesture detected. Idle action: {self.mode}.")
-
-        if self.mode == "thumbs_up":
-            if self.next_step_time == 0.0:
-                apply_thumbs_up_idle_posture(head_arm, hand, self.cfg, self.devices)
-                self.next_step_time = now + self.cfg.thumbs_up_hold_s
-            elif now >= self.next_step_time:
-                self._move_to_ready_posture(head_arm, hand)
-            return self.mode
-
-        if now < self.next_step_time:
-            return self.mode
-
-        if self.dance_steps_done >= self.cfg.dance_steps:
-            self._move_to_ready_posture(head_arm, hand)
-            return self.mode
-
-        dance_postures = (
-            (
-                (-25.0, 35.0),
-                (30.0, -50.0, 30.0, 0.0, -30.0, 0.0),
-                (0.0, 1.0, 0.0, 1.0, 1.0, 0.0),
-            ),
-            (
-                (-25.0, -15.0),
-                (30.0, -70.0, 60.0, 0.0, 30.0, 0.0),
-                (0.0, 1.0, 0.0, 1.0, 1.0, 0.0),
-            ),
-        )
-        head_deg, arm_deg, hand_q_norm = dance_postures[self.dance_index]
-        apply_posture(head_arm, hand, head_deg, arm_deg, hand_q_norm, devices=self.devices)
-        self.dance_index = (self.dance_index + 1) % len(dance_postures)
-        self.dance_steps_done += 1
-        self.next_step_time = now + self.cfg.dance_interval_s
-        return self.mode
+        if not self.active:
+            apply_thumbs_up_idle_posture(head_arm, hand, self.cfg, self.devices)
+            self.active = True
+        return "thumbs_up"
 
 
 class RpsMotionWorker:
     """Own runtime robot commands; keep capture and OpenCV on the main thread.
 
-    Finish each gesture's clearance sequence before taking the latest request.
-    There is no command backlog. Shutdown alone interrupts a sequence's delays.
+    A new request interrupts the current sequence; only the latest is processed.
+    Repeated requests for the same gesture do not restart it.
     """
 
     def __init__(self, head_arm, hand, gestures, postures, arm_cfg, idle_motion,
@@ -389,9 +315,10 @@ class RpsMotionWorker:
         self.clock = clock
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._changed = threading.Event()
         self._requested = None
-        self._error = None
         self._last_gesture = None
+        self._error = None
         self._inactive_since = clock()
         self._thread = threading.Thread(target=self._run, name="rps-motion")
 
@@ -403,7 +330,9 @@ class RpsMotionWorker:
             raise ValueError("Unknown robot gesture: {}".format(gesture))
         self.raise_if_failed()
         with self._lock:
-            self._requested = gesture
+            if gesture != self._requested:
+                self._requested = gesture
+                self._changed.set()
 
     def raise_if_failed(self):
         with self._lock:
@@ -413,6 +342,7 @@ class RpsMotionWorker:
 
     def close(self):
         self._stop.set()
+        self._changed.set()
         if self._thread.ident is not None:
             # Never close controllers while the worker may still be using them.
             self._thread.join()
@@ -420,27 +350,33 @@ class RpsMotionWorker:
     def _update(self):
         with self._lock:
             gesture = self._requested
+            self._changed.clear()
         now = self.clock()
         if gesture is not None:
             self._inactive_since = now
             self.idle_motion.reset()
             if gesture != self._last_gesture:
+                self._last_gesture = gesture
                 apply_rps_head_arm_posture(
                     self.head_arm, gesture, self.postures, self.arm_cfg,
                     arm_dev=self.devices["head_arm"],
                 )
-                if self._stop.is_set():
+                if self._stop.is_set() or self._changed.is_set():
                     return
                 apply_real_hand_gesture_sequence(
                     self.hand, self.gestures[gesture],
-                    can_iface=self.devices["can_iface"], stop_event=self._stop,
+                    can_iface=self.devices["can_iface"], stop_event=self._changed,
                 )
-                self._last_gesture = gesture
+                if not self._changed.is_set():
+                    self._last_gesture = gesture
                 self._inactive_since = self.clock()
         else:
-            self._last_gesture = None
+            if self._last_gesture is not None:
+                self._last_gesture = None
+                self._inactive_since = now
             if (self.idle_motion.cfg.enabled
-                    and now - self._inactive_since >= self.idle_motion.cfg.trigger_after_s):
+                    and now - self._inactive_since >= self.idle_motion.cfg.trigger_after_s
+                    and not self._stop.is_set() and not self._changed.is_set()):
                 self.idle_motion.update(self.head_arm, self.hand, now)
 
     def _run(self):
@@ -491,7 +427,7 @@ def main() -> None:
     print("\033[91mKeep the physical emergency stop button within reach.\033[0m\n")
 
     retargeting = init_right_hand_retargeting()
-    detector = SingleHandDetector(hand_type="Right", selfie=False)
+    detector = RpsHandDetector()
     finger_indices = infer_finger_indices(retargeting.joint_names)
     robot_gestures = build_real_hand_gesture_sequences(hand_cfg)
     rps_head_arm_postures = build_rps_head_arm_postures()
@@ -511,6 +447,9 @@ def main() -> None:
                 baudrate=head_arm_cfg.baudrate,
                 return_delay=0,
             )
+        print(f"[Profile] Head/arm speed (deg/s): {head_arm_cfg.speed_deg_s}; acceleration (deg/s²): {head_arm_cfg.accel_deg_s2}")
+        with device_operation("head_arm", head_arm_cfg.dev, "set_profile"):
+            head_arm.set_profile(deg_list_to_rad(head_arm_cfg.speed_deg_s), deg_list_to_rad(head_arm_cfg.accel_deg_s2))
         with device_operation('head_arm', head_arm_cfg.dev, 'motion/readback'):
             move_head_arm_to_initial_pose(head_arm, head_arm_cfg)
 
@@ -566,18 +505,18 @@ def main() -> None:
                     break
 
                 rgb = cv2.cvtColor(bgr_view, cv2.COLOR_BGR2RGB)
-                _, joint_pos, _, _ = detector.detect(rgb)
+                raw, status = detector.detect(rgb, bgr_view)
 
                 previous = stable.last_stable
-                raw = "unknown"
                 scores = None
-                if joint_pos is not None:
-                    qpos = retarget_joint_pos(retargeting, joint_pos)
-                    scores = finger_bend_scores(qpos, finger_indices)
-                    raw = classify_rps(scores, rps_cfg.thresholds)
-
-                human_stable = stable.update(raw, rps_cfg.stable_frames, rps_cfg.unknown_reset_frames)
-                robot_gesture = winning_gesture(human_stable) if joint_pos is not None else None
+                if status != "Right hand detected":
+                    stable = StableGesture()
+                    human_stable = "unknown"
+                else:
+                    if raw == "unknown":
+                        status = "Hold a clear gesture"
+                    human_stable = stable.update(raw, rps_cfg.stable_frames, rps_cfg.unknown_reset_frames)
+                robot_gesture = winning_gesture(human_stable) if raw == human_stable else None
                 if human_stable != previous:
                     print(f"Human: {human_stable} | D1: {robot_gesture or '-'}")
                 motion_worker.request(robot_gesture)
@@ -590,6 +529,7 @@ def main() -> None:
                     robot=robot_gesture,
                     scores=scores if rps_cfg.show_scores else None,
                     thresholds=rps_cfg.thresholds,
+                    status=status, raw=raw,
                 )
                 with device_operation("display", "OpenCV", "visualization"):
                     cv2.imshow(window_name, overlay)
@@ -604,6 +544,7 @@ def main() -> None:
         if motion_worker is not None:
             motion_worker.close()
         try:
+            detector.close()
             cv2.destroyAllWindows()
         except Exception:
             pass
